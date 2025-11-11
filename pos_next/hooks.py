@@ -96,7 +96,11 @@ fixtures = [
 				[
 					"Sales Invoice-posa_pos_opening_shift",
 					"Sales Invoice-posa_is_printed",
-					"Item-custom_company"
+					"Item-custom_company",
+					"POS Profile-create_pos_invoice_instead_of_sales_invoice",
+					"POS Profile-posa_cash_mode_of_payment",
+					"POS Profile-posa_allow_delete",
+					"POS Profile-posa_block_sale_beyond_available_qty"
 				]
 			]
 		]
@@ -186,9 +190,14 @@ doc_events = {
 		"validate": "pos_next.validations.validate_item"
 	},
 	"Sales Invoice": {
+		"validate": "pos_next.api.sales_invoice_hooks.validate",
+		"before_cancel": "pos_next.api.sales_invoice_hooks.before_cancel",
 		"on_submit": "pos_next.realtime_events.emit_stock_update_event",
 		"on_cancel": "pos_next.realtime_events.emit_stock_update_event",
 		"after_insert": "pos_next.realtime_events.emit_invoice_created_event"
+	},
+	"POS Profile": {
+		"on_update": "pos_next.realtime_events.emit_pos_profile_updated_event"
 	}
 }
 
@@ -196,8 +205,15 @@ doc_events = {
 # ---------------
 
 scheduler_events = {
+	"hourly": [
+		"pos_next.tasks.branding_monitor.monitor_branding_integrity",
+	],
 	"daily": [
 		"pos_next.tasks.cleanup_expired_promotions.cleanup_expired_promotions",
+		"pos_next.tasks.branding_monitor.validate_all_active_sessions",
+	],
+	"monthly": [
+		"pos_next.tasks.branding_monitor.reset_tampering_counter",
 	],
 }
 

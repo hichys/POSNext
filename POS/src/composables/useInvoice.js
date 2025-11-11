@@ -1,5 +1,5 @@
 import { createResource } from "frappe-ui"
-import { computed, ref } from "vue"
+import { computed, ref, toRaw } from "vue"
 import { isOffline } from "@/utils/offline"
 
 export function useInvoice() {
@@ -12,6 +12,7 @@ export function useInvoice() {
 	const additionalDiscount = ref(0)
 	const couponCode = ref(null)
 	const taxRules = ref([]) // Tax rules from POS Profile
+	const taxInclusive = ref(false) // Tax inclusive setting from POS Settings
 
 	// Performance: Incrementally maintained aggregates (updated on add/remove/change)
 	// This avoids O(n) array reductions on every reactive change
@@ -86,6 +87,14 @@ export function useInvoice() {
 		auto: false,
 	})
 
+	const getDefaultCustomerResource = createResource({
+		url: "pos_next.api.pos_profile.get_default_customer",
+		makeParams({ pos_profile }) {
+			return { pos_profile }
+		},
+		auto: false,
+	})
+
 	const cleanupDraftsResource = createResource({
 		url: "pos_next.api.invoices.cleanup_old_drafts",
 		auto: false,
@@ -94,23 +103,36 @@ export function useInvoice() {
 	// ========================================================================
 	// COMPUTED TOTALS - IMPORTANT: Subtotal uses price_list_rate (original price)
 	// ========================================================================
-	// Formula: Grand Total = Subtotal + Tax - Discount
-	// - Subtotal: Sum of (price_list_rate × quantity) for all items
-	// - Discount: Sum of discount_amounts + additional cart discount
-	// - Tax: Sum of tax amounts
-	// This ensures discounts are only applied once!
+	// Formula depends on tax_inclusive mode:
+	//
+	// TAX EXCLUSIVE (default):
+	// - Subtotal: Sum of (price_list_rate × quantity) = net amounts
+	// - Tax: Calculated and added on top
+	// - Grand Total = Subtotal - Discount + Tax
+	//
+	// TAX INCLUSIVE:
+	// - Subtotal: Sum of (price_list_rate × quantity) = gross amounts (includes tax)
+	// - Tax: Extracted from prices (for display only)
+	// - Grand Total = Subtotal - Discount (tax already included!)
+	//
+	// This ensures tax is not double-counted in inclusive mode!
 	// ========================================================================
 	const subtotal = computed(() => _cachedSubtotal.value)
 	const totalTax = computed(() => _cachedTotalTax.value)
 	const totalDiscount = computed(
 		() => _cachedTotalDiscount.value + (additionalDiscount.value || 0),
 	)
-	const grandTotal = computed(
-		() =>
-			_cachedSubtotal.value +
-			_cachedTotalTax.value -
-			(_cachedTotalDiscount.value + (additionalDiscount.value || 0)),
-	)
+	const grandTotal = computed(() => {
+		const discount = _cachedTotalDiscount.value + (additionalDiscount.value || 0)
+
+		if (taxInclusive.value) {
+			// Tax inclusive: Subtotal already includes tax, so don't add it again
+			return _cachedSubtotal.value - discount
+		} else {
+			// Tax exclusive: Add tax on top of subtotal
+			return _cachedSubtotal.value + _cachedTotalTax.value - discount
+		}
+	})
 	const totalPaid = computed(() => _cachedTotalPaid.value)
 
 	const remainingAmount = computed(() => {
@@ -417,57 +439,68 @@ export function useInvoice() {
 		}
 	}
 
+	/**
+	 * Recalculates all pricing fields for an invoice item.
+	 *
+	 * This function is the single source of truth for item-level calculations,
+	 * ensuring consistency between UI display and backend invoice data.
+	 *
+	 * Calculation Flow:
+	 * 1. Base Amount    = price_list_rate × quantity
+	 * 2. Discount       = Applied based on percentage or fixed amount
+	 * 3. Net Amount     = Base Amount - Discount (may include/exclude tax)
+	 * 4. Tax Amount     = Calculated based on tax_inclusive mode
+	 * 5. Final Amount   = Stored in item.amount for backend processing
+	 *
+	 * Important Design Decisions:
+	 * - item.rate always reflects the original list price (price_list_rate)
+	 * - Discounts are stored separately (discount_amount, discount_percentage)
+	 * - This allows UI to display original prices with clear discount visibility
+	 * - Backend receives calculated net rate (amount/quantity) for accurate totals
+	 *
+	 * Tax Modes:
+	 * - Tax Inclusive: Price includes tax. Extract net = gross / (1 + tax_rate)
+	 * - Tax Exclusive: Tax added on top. Tax = net × tax_rate
+	 *
+	 * @param {Object} item - Invoice item object with quantity, rates, and discount fields
+	 */
 	function recalculateItem(item) {
-		// ========================================================================
-		// ITEM CALCULATION - SINGLE SOURCE OF TRUTH
-		// ========================================================================
-		// This function calculates all item pricing in the correct order:
-		// 1. Base Amount (price_list_rate × quantity)
-		// 2. Discount Amount
-		// 3. Final Rate (discounted price per unit)
-		// 4. Net Amount (after discount, before tax)
-		// 5. Tax Amount
-		// 6. Total Amount (net + tax)
-		//
-		// IMPORTANT: Always use price_list_rate as the base for calculations
-		// to avoid double-discount bugs!
-		// ========================================================================
-
-		// Step 1: Calculate base amount using price_list_rate (original price before discount)
-		// Use price_list_rate if available, otherwise fall back to rate
+		// Determine the base unit price (original list price)
 		const priceListRate = item.price_list_rate || item.rate
 		const baseAmount = item.quantity * priceListRate
 
-		// Step 2: Calculate discount amount
+		// Calculate discount from either percentage or fixed amount
 		let discountAmount = 0
 		if (item.discount_percentage > 0) {
-			// Calculate from percentage
 			discountAmount = (baseAmount * item.discount_percentage) / 100
 		} else if (item.discount_amount > 0) {
-			// If discount_amount is set directly, use it and calculate percentage
 			discountAmount = item.discount_amount
+			// Sync percentage when amount is provided directly
 			item.discount_percentage =
 				baseAmount > 0 ? (discountAmount / baseAmount) * 100 : 0
 		}
 		item.discount_amount = discountAmount
 
-		// Step 3: Calculate final rate (price after discount per unit)
-		// This is the actual selling price per unit after applying the discount
-		item.rate = item.quantity > 0 ? (baseAmount - discountAmount) / item.quantity : priceListRate
-
-		// Step 4: Calculate net amount (after discount, before tax)
-		const netAmount = baseAmount - discountAmount
-
-		// Step 5: Calculate tax on net amount (optimized with cached tax rate)
+		// Calculate tax based on inclusive/exclusive mode
 		const totalTaxRate = calculateTotalTaxRate()
-		const taxAmount = (netAmount * totalTaxRate) / 100
+		let netAmount = 0
+		let taxAmount = 0
+
+		if (taxInclusive.value && totalTaxRate > 0) {
+			// Tax-inclusive: Work backwards from gross to extract net and tax
+			const grossAmount = baseAmount - discountAmount
+			netAmount = grossAmount / (1 + totalTaxRate / 100)
+			taxAmount = grossAmount - netAmount
+		} else {
+			// Tax-exclusive: Calculate tax on top of net amount
+			netAmount = baseAmount - discountAmount
+			taxAmount = (netAmount * totalTaxRate) / 100
+		}
+
+		// Update item fields
 		item.tax_amount = taxAmount
-
-		// Step 6: Calculate final item amount (net amount without tax)
-		// Note: Tax is stored separately in item.tax_amount and added at invoice level
-		item.amount = netAmount
-
-		// Vue 3 reactivity tracks mutations automatically - no need to replace array
+		item.rate = priceListRate  // Preserve original price for display
+		item.amount = netAmount    // Net amount for backend calculations
 	}
 
 	function addPayment(payment) {
@@ -507,7 +540,10 @@ export function useInvoice() {
 		 * Validate stock availability before submission
 		 * Returns array of errors if stock is insufficient
 		 */
-		const items = invoiceItems.value.map((item) => ({
+		// Use toRaw() to ensure we get current, non-reactive values (prevents stale cached quantities)
+		const rawItems = toRaw(invoiceItems.value)
+
+		const items = rawItems.map((item) => ({
 			item_code: item.item_code,
 			qty: item.quantity,
 			warehouse: item.warehouse,
@@ -530,19 +566,31 @@ export function useInvoice() {
 
 	async function saveDraft() {
 		/**
-		 * Save invoice as draft (Step 1 - POSAwesome style)
+		 * Save invoice as draft (Step 1)
 		 * This creates the invoice with docstatus=0
 		 */
+		// Use toRaw() to ensure we get current, non-reactive values (prevents stale cached quantities)
+		const rawItems = toRaw(invoiceItems.value)
+		const rawPayments = toRaw(payments.value)
+
 		const invoiceData = {
 			doctype: "Sales Invoice",
 			pos_profile: posProfile.value,
 			posa_pos_opening_shift: posOpeningShift.value,
 			customer: customer.value?.name || customer.value,
-			items: invoiceItems.value.map((item) => ({
+			items: rawItems.map((item) => ({
 				item_code: item.item_code,
 				item_name: item.item_name,
 				qty: item.quantity,
-				rate: item.rate,
+				// IMPORTANT: Rate calculation depends on tax mode and discounts
+				// Tax-inclusive mode: Send gross amount (price after discount, before tax extraction)
+				//   - With discount: price_list_rate - discount_amount
+				//   - Without discount: price_list_rate
+				//   ERPNext will extract net amount based on included_in_print_rate flag
+				// Tax-exclusive mode: Send net amount (after discount, before tax addition)
+				rate: taxInclusive.value
+					? ((item.price_list_rate || item.rate) - (item.discount_amount || 0) / (item.quantity || 1))
+					: (item.quantity > 0 ? item.amount / item.quantity : item.rate),
 				price_list_rate: item.price_list_rate || item.rate,
 				uom: item.uom,
 				warehouse: item.warehouse,
@@ -552,7 +600,7 @@ export function useInvoice() {
 				discount_percentage: item.discount_percentage || 0,
 				discount_amount: item.discount_amount || 0,
 			})),
-			payments: payments.value.map((p) => ({
+			payments: rawPayments.map((p) => ({
 				mode_of_payment: p.mode_of_payment,
 				amount: p.amount,
 				type: p.type,
@@ -569,22 +617,35 @@ export function useInvoice() {
 
 	async function submitInvoice() {
 		/**
-		 * Two-step submission process (POSAwesome style):
+		 * Two-step submission process:
 		 * 1. Create/update draft invoice
 		 * 2. Validate stock and submit
 		 */
 		try {
 			// Step 1: Create invoice draft
+			// Use toRaw() to ensure we get current, non-reactive values (prevents stale cached quantities)
+			const rawItems = toRaw(invoiceItems.value)
+			const rawPayments = toRaw(payments.value)
+
 			const invoiceData = {
 				doctype: "Sales Invoice",
 				pos_profile: posProfile.value,
 				posa_pos_opening_shift: posOpeningShift.value,
 				customer: customer.value?.name || customer.value,
-				items: invoiceItems.value.map((item) => ({
+				items: rawItems.map((item) => ({
 					item_code: item.item_code,
 					item_name: item.item_name,
 					qty: item.quantity,
-					rate: item.rate,
+					// IMPORTANT: Rate calculation depends on tax mode and discounts
+					// Tax-inclusive mode: Send gross amount (price after discount, before tax extraction)
+					//   - With discount: price_list_rate - discount_amount
+					//   - Without discount: price_list_rate
+					//   ERPNext will extract net amount based on included_in_print_rate flag
+					// Tax-exclusive mode: Send net amount (after discount, before tax addition)
+					rate: taxInclusive.value
+						? ((item.price_list_rate || item.rate) - (item.discount_amount || 0) / (item.quantity || 1))
+						: (item.quantity > 0 ? item.amount / item.quantity : item.rate),
+					price_list_rate: item.price_list_rate || item.rate,
 					uom: item.uom,
 					warehouse: item.warehouse,
 					batch_no: item.batch_no,
@@ -593,7 +654,7 @@ export function useInvoice() {
 					discount_percentage: item.discount_percentage || 0,
 					discount_amount: item.discount_amount || 0,
 				})),
-				payments: payments.value.map((p) => ({
+				payments: rawPayments.map((p) => ({
 					mode_of_payment: p.mode_of_payment,
 					amount: p.amount,
 					type: p.type,
@@ -697,23 +758,46 @@ export function useInvoice() {
 		}
 	}
 
-	function resetInvoice() {
-		invoiceItems.value = []
+	/**
+	 * Sets the default customer from POS Profile if available.
+	 * This is called when resetting/clearing the cart to auto-select
+	 * the default customer configured in the POS Profile.
+	 */
+	async function setDefaultCustomer() {
+		// Reset to null first
 		customer.value = null
-		payments.value = []
-		additionalDiscount.value = 0
-		couponCode.value = null
 
-		// Reset incremental cache
-		_cachedSubtotal.value = 0
-		_cachedTotalTax.value = 0
-		_cachedTotalDiscount.value = 0
-		_cachedTotalPaid.value = 0
+		// Only fetch default customer if we have a POS Profile
+		if (!posProfile.value) {
+			return
+		}
+
+		try {
+			const result = await getDefaultCustomerResource.submit({
+				pos_profile: posProfile.value,
+			})
+
+			// Set the default customer if one is configured
+			if (result && result.customer) {
+				// Create customer object matching the structure from customer selection
+				customer.value = {
+					name: result.customer,
+					customer_name: result.customer_name || result.customer,
+					customer_group: result.customer_group,
+				}
+			}
+		} catch (error) {
+			// Silently fail - default customer is optional
+			console.log("No default customer set in POS Profile")
+		}
 	}
 
-	async function clearCart() {
+	/**
+	 * Resets the invoice to a clean state.
+	 * If a POS Profile is active and has a default customer, it will be pre-selected.
+	 */
+	function resetInvoice() {
 		invoiceItems.value = []
-		customer.value = null
 		payments.value = []
 		additionalDiscount.value = 0
 		couponCode.value = null
@@ -723,6 +807,29 @@ export function useInvoice() {
 		_cachedTotalTax.value = 0
 		_cachedTotalDiscount.value = 0
 		_cachedTotalPaid.value = 0
+
+		// Set default customer from POS Profile if available
+		setDefaultCustomer()
+	}
+
+	/**
+	 * Clears the cart and resets to default state.
+	 * If a POS Profile is active and has a default customer, it will be pre-selected.
+	 */
+	async function clearCart() {
+		invoiceItems.value = []
+		payments.value = []
+		additionalDiscount.value = 0
+		couponCode.value = null
+
+		// Reset incremental cache
+		_cachedSubtotal.value = 0
+		_cachedTotalTax.value = 0
+		_cachedTotalDiscount.value = 0
+		_cachedTotalPaid.value = 0
+
+		// Set default customer from POS Profile if available
+		setDefaultCustomer()
 
 		// Cleanup old draft invoices (older than 1 hour) in background
 		// Skip if offline to avoid network errors
@@ -739,15 +846,20 @@ export function useInvoice() {
 		}
 	}
 
-	async function loadTaxRules(profileName) {
+	async function loadTaxRules(profileName, posSettings = null) {
 		/**
-		 * Load tax rules from POS Profile
+		 * Load tax rules from POS Profile and tax inclusive setting from POS Settings
 		 */
 		try {
 			const result = await getTaxesResource.submit({ pos_profile: profileName })
 			taxRules.value = result?.data || result || []
 
-			// Recalculate all items with new tax rules
+			// Load tax inclusive setting from POS Settings if provided
+			if (posSettings && posSettings.tax_inclusive !== undefined) {
+				taxInclusive.value = posSettings.tax_inclusive || false
+			}
+
+			// Recalculate all items with new tax rules and tax inclusive setting
 			invoiceItems.value.forEach((item) => recalculateItem(item))
 
 			// Rebuild cache after bulk operation
@@ -761,6 +873,19 @@ export function useInvoice() {
 		}
 	}
 
+	function setTaxInclusive(value) {
+		/**
+		 * Set tax inclusive mode and recalculate all items
+		 */
+		taxInclusive.value = value
+
+		// Recalculate all items with new tax inclusive setting
+		invoiceItems.value.forEach((item) => recalculateItem(item))
+
+		// Rebuild cache after bulk operation
+		rebuildIncrementalCache()
+	}
+
 	return {
 		// State
 		invoiceItems,
@@ -771,6 +896,7 @@ export function useInvoice() {
 		additionalDiscount,
 		couponCode,
 		taxRules,
+		taxInclusive,
 
 		// Computed
 		subtotal,
@@ -798,7 +924,9 @@ export function useInvoice() {
 		submitInvoice,
 		resetInvoice,
 		clearCart,
+		setDefaultCustomer,
 		loadTaxRules,
+		setTaxInclusive,
 		recalculateItem,
 		rebuildIncrementalCache,
 
